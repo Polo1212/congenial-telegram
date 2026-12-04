@@ -16,14 +16,17 @@ class SimulationControl(BaseModel):
 
 
 class ScenarioConfig(BaseModel):
-    """Simulation inputs only; this endpoint cannot control physical equipment."""
+    """Simulation inputs only. Backend interlocks remain authoritative."""
 
     model_config = ConfigDict(extra="forbid")
-    storage_medium: Literal["battery", "water"] | None = None
+    storage_medium: Literal["battery", "water", "thermal"] | None = None
     power_setpoint_w: float | None = Field(default=None, ge=0, le=1200)
     wind_speed_ms: float | None = Field(default=None, ge=0, le=60)
+    solar_generation_kw: float | None = Field(default=None, ge=0, le=1.5)
     demand_w: float | None = Field(default=None, ge=0, le=3000)
     battery_soc_pct: float | None = Field(default=None, ge=0, le=100)
+    bus_voltage_v: float | None = Field(default=None, ge=0, le=60)
+    load_shedding_enabled: bool | None = None
 
 
 @app.get("/api/health")
