@@ -1,16 +1,46 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from math import sin
+from typing import Literal
+
+StorageMedium = Literal["battery", "water"]
 
 
 @dataclass
 class Simulator:
-    """Deterministic illustrative telemetry. Never connected to physical devices."""
+    """Illustrative simulation only; never connected to physical devices."""
 
     step: int = 0
     running: bool = True
     emergency_shutdown: bool = False
+    storage_medium: StorageMedium = "battery"
+    power_setpoint_w: float = 1200.0
+    wind_speed_override_ms: float | None = None
+    demand_override_w: float | None = None
+    battery_soc_override_pct: float | None = None
+
+    def configure(
+        self,
+        *,
+        storage_medium: StorageMedium | None = None,
+        power_setpoint_w: float | None = None,
+        wind_speed_ms: float | None = None,
+        demand_w: float | None = None,
+        battery_soc_pct: float | None = None,
+    ) -> dict:
+        """Change simulation inputs in place. Configuration does not reset time/state."""
+        if storage_medium is not None:
+            self.storage_medium = storage_medium
+        if power_setpoint_w is not None:
+            self.power_setpoint_w = power_setpoint_w
+        if wind_speed_ms is not None:
+            self.wind_speed_override_ms = wind_speed_ms
+        if demand_w is not None:
+            self.demand_override_w = demand_w
+        if battery_soc_pct is not None:
+            self.battery_soc_override_pct = battery_soc_pct
+        return self.state()
 
     def tick(self) -> dict:
         if self.running and not self.emergency_shutdown:
@@ -26,6 +56,7 @@ class Simulator:
         return self.state()
 
     def reset(self) -> dict:
+        """Clear only the software shutdown latch; no physical action is possible."""
         self.emergency_shutdown = False
         return self.state()
 
@@ -33,20 +64,52 @@ class Simulator:
         t = self.step
         daylight = max(0.0, sin((t % 120) / 120 * 3.14159))
         solar = round(1500 * daylight * (0.82 + 0.08 * sin(t / 7)))
-        wind = round(180 + 120 * sin(t / 9) + 35 * sin(t / 3))
-        wind = max(0, min(400, wind))
+        wind_speed = self.wind_speed_override_ms
+        if wind_speed is None:
+            wind_speed = max(0.0, 8.0 + 3.0 * sin(t / 9) + 1.0 * sin(t / 3))
+        wind_speed = round(wind_speed, 1)
+        wind_overspeed = wind_speed > 25.0
+        # A simple capped curve is illustrative and not a turbine performance model.
+        wind = 0 if wind_overspeed else round(min(400, 400 * (wind_speed / 12) ** 3))
         thermal = round(260 * daylight * (0.8 + 0.1 * sin(t / 11)))
-        battery_soc = round(max(10, min(98, 68 + 19 * sin(t / 24))), 1)
+        battery_soc = self.battery_soc_override_pct
+        if battery_soc is None:
+            battery_soc = round(max(10, min(98, 68 + 19 * sin(t / 24))), 1)
         battery_voltage = round(48 + 1.4 * sin(t / 13), 1)
         bus_voltage = round(48 + 1.8 * sin(t / 10), 1)
-        current = round((solar + wind) / max(bus_voltage, 1) * 0.78, 1)
         hot_temp = round(48 + 5 * sin(t / 18), 1)
         cold_temp = round(12 + 2 * sin(t / 15), 1)
         hot_level = round(74 + 8 * sin(t / 20), 1)
         cold_level = round(67 + 10 * sin(t / 23), 1)
-        inverter = round(min(1200, max(0, solar + wind - 180)), 1)
+        demand = self.demand_override_w if self.demand_override_w is not None else 500.0
+        safe_reasons = []
+        if wind_overspeed:
+            safe_reasons.append("wind_overspeed")
+        if battery_soc <= 5:
+            safe_reasons.append("battery_deep_discharge")
         if self.emergency_shutdown:
-            solar = wind = thermal = current = inverter = 0
+            safe_reasons.append("emergency_shutdown_simulated")
+
+        battery_dispatch = 0.0
+        water_thermal_dispatch = 0.0
+        if not self.emergency_shutdown:
+            renewable = solar + wind
+            remaining_demand = max(0.0, demand - renewable)
+            if self.storage_medium == "battery" and battery_soc > 5:
+                battery_dispatch = min(remaining_demand, max(0.0, self.power_setpoint_w - renewable), 600.0)
+            elif self.storage_medium == "water":
+                # Water storage dispatch is heat only and does not serve electrical demand.
+                water_thermal_dispatch = min(float(thermal), max(0.0, demand))
+        if self.emergency_shutdown:
+            solar = wind = thermal = 0
+            battery_dispatch = water_thermal_dispatch = 0.0
+        available_electric = solar + wind + battery_dispatch
+        inverter_output = round(min(available_electric, self.power_setpoint_w, 1200.0))
+        served_demand = min(demand, inverter_output)
+        unmet_demand = round(max(0.0, demand - served_demand), 1)
+        load_shed = unmet_demand
+        current = round(available_electric / max(bus_voltage, 1), 1)
+        safe_mode = bool(safe_reasons)
         alerts = []
         if hot_temp >= 55:
             alerts.append({"id": "overtemperature", "severity": "critical", "message": "Hot tank temperature is at or above the simulated 55°C alert threshold."})
@@ -58,10 +121,19 @@ class Simulator:
             alerts.append({"id": "overcurrent", "severity": "warning", "message": "DC bus current is at or above the simulated 35 A alert threshold."})
         if min(hot_level, cold_level) <= 20:
             alerts.append({"id": "low-water", "severity": "warning", "message": "A conceptual tank is at or below the simulated 20% low-water threshold."})
+        if wind_overspeed:
+            alerts.append({"id": "wind-overspeed", "severity": "critical", "message": "Simulated wind speed exceeds 25 m/s; modeled wind generation is curtailed."})
+        if battery_soc <= 5:
+            alerts.append({"id": "battery-deep-discharge", "severity": "critical", "message": "Simulated battery state of charge is at or below 5%; battery discharge is inhibited."})
+        if unmet_demand > 0:
+            alerts.append({"id": "unmet-demand", "severity": "warning", "message": f"Simulated demand exceeds available modeled supply by {unmet_demand:.1f} W; automatic load shedding is modeled."})
         if self.emergency_shutdown:
             alerts.append({"id": "emergency-shutdown", "severity": "critical", "message": "Emergency shutdown is latched in simulation; simulated outputs are zero."})
+
         if self.emergency_shutdown:
             recommendation = "Shutdown simulation is latched. Review the simulated alert state before using the demo reset."
+        elif safe_mode:
+            recommendation = "Automatic simulation safe mode is active: unsafe modeled input or battery discharge is inhibited."
         elif battery_soc < 35:
             recommendation = "Simulated battery reserve is low. Prioritize conserving modeled electrical loads."
         elif solar > 700:
@@ -71,10 +143,12 @@ class Simulator:
         return {
             "timestamp": f"T+{t * 2:04d}s", "step": t,
             "simulation": {"active": self.running and not self.emergency_shutdown, "only": True, "label": "SIMULATED — NOT MEASURED"},
-            "system_status": "shutdown_simulated" if self.emergency_shutdown else ("online_simulation" if self.running else "paused_simulation"),
-            "sources": {"solar_w": solar, "solar_rated_w": 1500, "wind_w": wind, "wind_rated_w": 400, "thermal_w_th": thermal, "thermal_note": "Thermal collection shown as heat only; no net-electricity claim."},
-            "storage": {"battery_voltage_v": battery_voltage, "battery_capacity_ah": 100, "battery_nominal_kwh": 4.8, "battery_soc_pct": battery_soc, "hot_tank_gal": 100, "hot_tank_level_pct": hot_level, "hot_tank_temp_c": hot_temp, "cold_tank_gal": 100, "cold_tank_level_pct": cold_level, "cold_tank_temp_c": cold_temp},
-            "electrical": {"dc_bus_voltage_v": bus_voltage, "dc_bus_current_a": current, "inverter_output_w": inverter, "inverter_rated_w": 1200},
+            "system_status": "shutdown_simulated" if self.emergency_shutdown else ("safe_mode_simulation" if safe_mode else ("online_simulation" if self.running else "paused_simulation")),
+            "safety": {"safe_mode": safe_mode, "safe_mode_reasons": safe_reasons, "wind_overspeed": wind_overspeed, "wind_cutout_threshold_ms": 25.0},
+            "controls": {"storage_medium": self.storage_medium, "power_setpoint_w": self.power_setpoint_w, "demand_w": demand},
+            "sources": {"solar_w": solar, "solar_rated_w": 1500, "wind_w": wind, "wind_speed_ms": wind_speed, "wind_rated_w": 400, "thermal_w_th": thermal, "thermal_note": "Thermal collection shown as heat only; no net-electricity claim."},
+            "storage": {"dispatch_medium": self.storage_medium, "battery_voltage_v": battery_voltage, "battery_capacity_ah": 100, "battery_nominal_kwh": 4.8, "battery_soc_pct": battery_soc, "battery_dispatch_w": round(battery_dispatch, 1), "water_thermal_dispatch_w_th": round(water_thermal_dispatch, 1), "hot_tank_gal": 100, "hot_tank_level_pct": hot_level, "hot_tank_temp_c": hot_temp, "cold_tank_gal": 100, "cold_tank_level_pct": cold_level, "cold_tank_temp_c": cold_temp},
+            "electrical": {"dc_bus_voltage_v": bus_voltage, "dc_bus_current_a": current, "inverter_output_w": inverter_output, "inverter_rated_w": 1200, "demand_w": demand, "served_demand_w": round(served_demand, 1), "unmet_demand_w": unmet_demand, "load_shed_w": load_shed},
             "alerts": alerts,
             "recommendation": recommendation,
             "history_point": {"step": t, "solar_w": solar, "wind_w": wind, "thermal_w_th": thermal, "battery_soc_pct": battery_soc},

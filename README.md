@@ -1,78 +1,84 @@
 # AI Power Tower V1 — simulation-first prototype
 
-A local, simulation-only dashboard prototype for exploring a conceptual power-tower system. It combines a React + TypeScript frontend with a Python FastAPI telemetry simulator. **All readings, charts, AI recommendations, alerts, and shutdown behavior are simulated; none are measurements from physical equipment.**
+A local dashboard and FastAPI scenario simulator for a conceptual hybrid power tower. **Every reading and response is simulated, not measured physical performance.** The simulator has no equipment drivers or physical control paths; hardware integration stays disabled and unconfigured.
+
+## Current architecture
+
+- `frontend/`: React + TypeScript + Vite dashboard; requests `/api` through the development proxy.
+- `backend/app/main.py`: FastAPI endpoints for telemetry, simulation controls, scenario configuration, shutdown simulation, and disabled hardware status.
+- `backend/app/simulator.py`: deterministic scenario model for solar, wind, thermal collection, water/battery storage, demand, dispatch and simulated protection logic.
+- `backend/tests/`: pytest simulator/API tests.
 
 ## Safety and scope
 
-- V1 is a software simulation, not an electrical design, operating procedure, or validated energy model.
-- Hardware integration is intentionally unavailable. There are no hardware drivers, control interfaces, or network paths to real equipment. Do not connect this prototype to batteries, heaters, pumps, turbines, inverters, or microwave-power equipment.
-- The emergency shutdown control only changes simulated state in the software. It does not shut down any physical system.
-- Thermal collection/storage is reported as thermal energy only. This prototype does not claim thermal collection produces net electricity. Any such claim would require validated engineering measurements.
-- This project covers only the V1 local prototype; global power-tower and AI blimp concepts are out of scope.
+- Simulation only; thresholds, curves, dispatch, and performance are illustrative, not validated protection settings or engineering predictions.
+- Battery deep-discharge, automatic load-shed, overspeed cut-out, unmet-demand detection, safe mode, and emergency shutdown change software simulation state only.
+- Thermal output is shown in Wth as heat. No net-electricity claim is made for thermal collection or water storage.
+- Hardware integration remains disabled pending review/configuration by a qualified electrical engineer. Do not connect this application to real batteries, heaters, pumps, turbines, inverters, or microwave-power equipment.
+- This is the V1 local prototype; global power-tower and AI blimp concepts are outside scope.
 
-## Features
+## Requirements and setup
 
-- Responsive dashboard with an interactive isometric tower illustration (rotate, tilt, and select system layer).
-- Simulated solar (1,500 W rated), wind and thermal collection telemetry.
-- Two conceptual 100 US-gallon hot/cold water storage tanks.
-- 48 V, 100 Ah battery visualization (4.8 kWh nominal), DC bus and inverter-output monitoring.
-- AI-style, explainable energy-management recommendations based on simulated telemetry; this is rule-based demonstration logic, not a trained or safety-certified AI controller.
-- Live simulation controls, historical trend chart, system status and simulated safety alerts for overtemperature, overvoltage, undervoltage, overcurrent, low water and emergency shutdown.
-- FastAPI simulator API and backend tests.
+Python 3.10+, pip, Node.js 18+, npm. From the repository root, use two terminals.
 
-## Requirements
+### Backend (PowerShell)
 
-- Python 3.10+ and pip
-- Node.js 18+ and npm
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r backend\requirements.txt
+python -m pytest -q backend\tests
+python -m uvicorn app.main:app --app-dir backend --reload
+```
 
-## Run locally
-
-From the repository root, open two terminals.
-
-### Backend
+### Backend (macOS/Linux)
 
 ```bash
 python -m venv .venv
-# macOS/Linux
 source .venv/bin/activate
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -r backend/requirements.txt
-uvicorn app.main:app --app-dir backend --reload
+python -m pip install -r backend/requirements.txt
+python -m pytest -q backend/tests
+python -m uvicorn app.main:app --app-dir backend --reload
 ```
 
-The API is at `http://127.0.0.1:8000`; interactive API documentation is at `/docs`.
+API documentation is available at `http://127.0.0.1:8000/docs`.
 
-### Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open the Vite URL printed in the terminal (typically `http://localhost:5173`). Vite proxies `/api` requests to the local FastAPI server. The frontend displays an explicit simulation badge. If the API is unavailable, the dashboard shows a connection warning rather than presenting fallback data as live telemetry.
-
-## Tests and build
+### Frontend (second terminal)
 
 ```bash
-# Backend, from repository root
-pip install -r backend/requirements.txt
-PYTHONPATH=backend pytest -q backend/tests
-
-# Frontend
 cd frontend
 npm install
 npm test
 npm run build
+npm run dev
 ```
 
-## API overview
+Open the Vite URL (usually `http://localhost:5173`). Keep the backend running for API telemetry.
 
-- `GET /api/state` — current simulated telemetry, alerts, and recommendation.
-- `POST /api/tick` — advance the simulation by one time step and return telemetry.
-- `POST /api/simulation` — pause/resume simulated time with `{"running": true|false}`.
-- `POST /api/shutdown` — latch a simulated emergency shutdown; no physical action occurs.
-- `POST /api/reset` — clear the simulated shutdown latch for demonstration only.
-- `GET /api/hardware-status` — always reports disabled and unconfigured. There is deliberately no hardware-enable endpoint.
+## Simulation scenarios API
 
-The backend is intended for local development. Do not expose it as an operational control system.
+`POST /api/config` changes scenario inputs in place and preserves the simulation step. All parameters are optional; unknown fields and out-of-range values are rejected.
+
+```json
+{
+  "storage_medium": "water",
+  "power_setpoint_w": 900,
+  "wind_speed_ms": 26,
+  "demand_w": 1800,
+  "battery_soc_pct": 4.5
+}
+```
+
+- `storage_medium`: `battery` or `water`. Water dispatch is heat-only (Wth) and never counted as electric supply.
+- `power_setpoint_w`: 0–1200 W modeled output cap.
+- `wind_speed_ms`: 0–60 m/s simulated sensor input; above 25 m/s modeled wind generation is curtailed and safe mode is shown.
+- `demand_w`: 0–3000 W simulated load.
+- `battery_soc_pct`: 0–100% simulated battery SOC; at/below 5%, simulated discharge is inhibited and safe mode is shown.
+
+Other endpoints: `GET /api/state`, `POST /api/tick`, `POST /api/simulation` (`{"running": true|false}`), `POST /api/shutdown`, `POST /api/reset`, and `GET /api/hardware-status` (always disabled/unconfigured). Configuration inputs do not reset simulation time. Fault recovery in the simulator occurs when the scenario input returns to a safe value; emergency shutdown is separately latched until the simulation-only reset endpoint is used.
+
+## Engineering status
+
+Implemented: existing React dashboard preserved; simulation-only FastAPI model; persistent-in-step scenario configuration; solar/wind/thermal telemetry; conceptual hot/cold tanks; battery/DC bus/inverter values; battery discharge limit; wind cutout; simulated safe mode, load shedding and unmet-demand alerts; rule-based advisory; hardware-disabled status; automated backend tests.
+
+Limitations: no frontend scenario editor yet (scenario inputs use `/api/config`); no physical sensor data, validated generation/storage model, electrical protection certification, or hardware integration; thermal storage cannot be treated as electricity production. Run the commands above to verify tests locally; remotely committing source does not constitute a test run.

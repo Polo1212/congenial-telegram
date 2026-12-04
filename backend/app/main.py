@@ -1,6 +1,8 @@
+from typing import Literal
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.simulator import Simulator
 
@@ -13,6 +15,17 @@ class SimulationControl(BaseModel):
     running: bool
 
 
+class ScenarioConfig(BaseModel):
+    """Simulation inputs only; this endpoint cannot control physical equipment."""
+
+    model_config = ConfigDict(extra="forbid")
+    storage_medium: Literal["battery", "water"] | None = None
+    power_setpoint_w: float | None = Field(default=None, ge=0, le=1200)
+    wind_speed_ms: float | None = Field(default=None, ge=0, le=60)
+    demand_w: float | None = Field(default=None, ge=0, le=3000)
+    battery_soc_pct: float | None = Field(default=None, ge=0, le=100)
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True, "simulation_only": True, "hardware_enabled": False}
@@ -21,6 +34,11 @@ def health():
 @app.get("/api/state")
 def state():
     return sim.state()
+
+
+@app.post("/api/config")
+def configure_simulation(config: ScenarioConfig):
+    return sim.configure(**config.model_dump(exclude_unset=True))
 
 
 @app.post("/api/tick")
